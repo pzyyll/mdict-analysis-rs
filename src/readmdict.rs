@@ -1,17 +1,19 @@
-#![allow(unused)]
-
 use std::{
+    borrow::Cow,
     collections::{HashMap, VecDeque},
     fs::File,
-    io::{BufReader, Cursor, Read, Seek, SeekFrom, Write},
-    iter, result,
+    io::{BufReader, Cursor, Read, Seek, SeekFrom},
+    iter,
+    ops::Deref,
+    path::{Path, PathBuf},
+    sync::LazyLock,
 };
 
 use adler2::adler32_slice;
 use byteorder::{BigEndian, ByteOrder, LittleEndian, ReadBytesExt};
-use encoding_rs::{Encoding, UTF_16LE, UTF_8};
+use encoding_rs::{DecoderResult, Encoding, UTF_16BE, UTF_16LE, UTF_8};
 use flate2::read::ZlibDecoder;
-use regex::{bytes::Regex as BytesRegex, Regex};
+use regex::bytes::{Captures, Regex as BytesRegex};
 use rust_lzo::LZOContext;
 use xxhash_rust::xxh64::xxh64;
 
@@ -26,15 +28,6 @@ enum NumberFormat {
 }
 
 impl NumberFormat {
-    fn as_str(&self) -> &str {
-        match self {
-            NumberFormat::BI => ">I",
-            NumberFormat::BQ => ">Q",
-            NumberFormat::BH => ">H",
-            NumberFormat::BB => ">B",
-        }
-    }
-
     fn size(&self) -> usize {
         match self {
             NumberFormat::BI => 4,
@@ -52,28 +45,99 @@ impl NumberFormat {
             NumberFormat::BB => Ok(r.read_u8()?.into()),
         }
     }
+}
 
-    fn read_buff(&self, buf: &[u8]) -> Result<u64, std::io::Error> {
-        let mut buf = Cursor::new(buf);
-        self.read(&mut buf)
+fn unescape_entities(text: &[u8]) -> Vec<u8> {
+    static ENTITIES: LazyLock<BytesRegex> =
+        LazyLock::new(|| BytesRegex::new(r"&(?:lt|gt|quot|amp);").unwrap());
+    ENTITIES
+        .replace_all(text, |cap: &Captures<'_>| match &cap[0] {
+            b"&lt;" => b"<",
+            b"&gt;" => b">",
+            b"&quot;" => b"\"",
+            _ => b"&",
+        })
+        .into_owned()
+}
+
+fn split_lines(mut data: &[u8]) -> impl Iterator<Item = &[u8]> {
+    iter::from_fn(move || {
+        if data.is_empty() {
+            return None;
+        }
+        if let Some(i) = data.iter().position(|&byte| matches!(byte, b'\r' | b'\n')) {
+            let line = &data[..i];
+            let newline_len = if data[i..].starts_with(b"\r\n") { 2 } else { 1 };
+            data = &data[i + newline_len..];
+            Some(line)
+        } else {
+            Some(std::mem::take(&mut data))
+        }
+    })
+}
+
+fn utf16_with_bom(data: &[u8]) -> (&'static Encoding, &[u8]) {
+    if let Some(rest) = data.strip_prefix(b"\xff\xfe") {
+        (UTF_16LE, rest)
+    } else if let Some(rest) = data.strip_prefix(b"\xfe\xff") {
+        (UTF_16BE, rest)
+    } else if cfg!(target_endian = "little") {
+        (UTF_16LE, data)
+    } else {
+        (UTF_16BE, data)
     }
 }
 
-fn unescape_entities(text: &str) -> String {
-    // def _unescape_entities(text):
-    //     """
-    //     unescape offending tags < > " &
-    //     """
-    //     text = text.replace(b'&lt;', b'<')
-    //     text = text.replace(b'&gt;', b'>')
-    //     text = text.replace(b'&quot;', b'"')
-    //     text = text.replace(b'&amp;', b'&')
-    //     return text
+fn decode_text<'a>(data: &'a [u8], encoding: &str) -> Cow<'a, str> {
+    let label = if matches!(encoding, "UTF-8" | "UTF-16") {
+        Cow::Borrowed(encoding)
+    } else {
+        Cow::Owned(encoding.to_ascii_uppercase().replace('_', "-"))
+    };
+    let (codec, mut rest) = match label.as_ref() {
+        "UTF-8" | "UTF8" | "U8" | "CP65001" => (UTF_8, data),
+        "UTF-8-SIG" => (UTF_8, data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data)),
+        "UTF-16" | "UTF16" => utf16_with_bom(data),
+        "UTF-16-LE" | "UTF-16LE" => (UTF_16LE, data),
+        "UTF-16-BE" | "UTF-16BE" => (UTF_16BE, data),
+        "ASCII" | "US-ASCII" | "US" | "646" | "ANSI-X3.4-1968" => {
+            return Cow::Owned(
+                data.iter()
+                    .copied()
+                    .filter(u8::is_ascii)
+                    .map(char::from)
+                    .collect(),
+            );
+        }
+        "LATIN-1" | "LATIN1" | "ISO-8859-1" | "ISO8859-1" | "CP819" | "IBM819" | "L1" => {
+            return Cow::Owned(data.iter().copied().map(char::from).collect());
+        }
+        label => (
+            Encoding::for_label(label.as_bytes())
+                .unwrap_or_else(|| panic!("Unsupported text encoding: {encoding}")),
+            data,
+        ),
+    };
+    if let Some(decoded) = codec.decode_without_bom_handling_and_without_replacement(rest) {
+        return decoded;
+    }
 
-    text.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&amp;", "&")
+    let mut decoder = codec.new_decoder_without_bom_handling();
+    let mut decoded = String::with_capacity(
+        decoder
+            .max_utf8_buffer_length_without_replacement(rest.len())
+            .expect("Decoded text exceeds the platform address space"),
+    );
+    loop {
+        let (status, consumed) =
+            decoder.decode_to_string_without_replacement(rest, &mut decoded, true);
+        rest = &rest[consumed..];
+        match status {
+            DecoderResult::InputEmpty => return Cow::Owned(decoded),
+            DecoderResult::Malformed(..) => {}
+            DecoderResult::OutputFull => decoded.reserve(rest.len().saturating_mul(4).max(4)),
+        }
+    }
 }
 
 fn decrypt_regcode_by_userid(reg_code: &[u8], userid: &[u8]) -> Vec<u8> {
@@ -82,18 +146,13 @@ fn decrypt_regcode_by_userid(reg_code: &[u8], userid: &[u8]) -> Vec<u8> {
     s20.encrypt_bytes(reg_code)
 }
 
-fn encrypt_uuid64(uuid: &str) -> Vec<u8> {
-    let mid = (uuid.len() + 1) / 2;
-
-    let first_half = &uuid[..mid];
-    let second_half = &uuid[mid..];
-
-    let first_hash = xxh64(first_half.as_bytes(), 0);
-    let second_hash = xxh64(second_half.as_bytes(), 0);
-
-    let mut encrypted_key = first_hash.to_be_bytes().to_vec();
-    encrypted_key.extend(second_hash.to_be_bytes());
-    encrypted_key
+fn encrypt_uuid64(uuid: &[u8]) -> Vec<u8> {
+    let (first, second) = uuid.split_at(uuid.len().div_ceil(2));
+    [
+        xxh64(first, 0).to_be_bytes(),
+        xxh64(second, 0).to_be_bytes(),
+    ]
+    .concat()
 }
 
 fn fast_decrypt(data: &[u8], key: &[u8]) -> Vec<u8> {
@@ -121,14 +180,8 @@ fn salsa_decrypt(data: &[u8], encrypt_key: &[u8]) -> Vec<u8> {
 }
 
 fn lzo_decompress(input: &[u8], len: usize) -> Vec<u8> {
-    let input = if input.starts_with(b"\xf0") {
-        &input[5..]
-    } else {
-        input
-    };
-
     let mut dst = vec![0u8; len];
-    let (dst, err) = LZOContext::decompress_to_slice(&input, &mut dst);
+    let (dst, err) = LZOContext::decompress_to_slice(input, &mut dst);
     assert!(
         err == rust_lzo::LZOError::OK,
         "decompress error: {:?}",
@@ -149,42 +202,54 @@ fn zlib_decompress(data: &[u8]) -> Vec<u8> {
     decompressed_bytes
 }
 
-type Item = (Vec<u8>, Vec<u8>);
+/// A UTF-8 key and its record. Resource records keep their original bytes.
+pub type Item = (Vec<u8>, Vec<u8>);
 
+/// Registration code and UTF-8 user ID.
+pub type Passcode<'a> = (&'a [u8], &'a [u8]);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileKind {
+    Dictionary,
+    Resource,
+}
+
+/// An MDX dictionary or MDD resource file.
 pub struct MDict {
-    fname: String,
+    fname: PathBuf,
+    kind: FileKind,
     encoding: String,
     encrypted_key: Option<Vec<u8>>,
     encrypt: i32,
     header: HashMap<String, String>,
+    header_bytes: HashMap<Vec<u8>, Vec<u8>>,
     substyle: bool,
-    stylesheet: HashMap<String, (String, String)>,
-    key_list: Vec<(u32, Vec<u8>)>,
-    version: f32,
+    stylesheet: HashMap<Vec<u8>, (Vec<u8>, Vec<u8>)>,
+    key_list: Vec<(u64, Vec<u8>)>,
+    version: f64,
     key_block_offset: u64,
-    // number_width: u32,
     number_format: NumberFormat,
     record_block_offset: u64,
     record_index_offset: u64,
     key_data_offset: u64,
     key_index_offset: u64,
-    num_entries: u32,
+    num_entries: u64,
 }
 
 struct MdictIteratorData<'a> {
-    mdict: &'a mut MDict,
+    mdict: &'a MDict,
     buff_reader: Option<BufReader<File>>,
     record_block_size: u64,
-    record_block_info_list: VecDeque<(usize, usize)>,
-    size_counter: usize,
+    record_block_info_list: VecDeque<(u64, u64)>,
+    size_counter: u64,
 
     key_list_index: usize,
     record_block: Option<Vec<u8>>,
-    record_block_offset: usize,
+    record_block_offset: u64,
 }
 
 impl<'a> MdictIteratorData<'a> {
-    fn new(mdict: &'a mut MDict) -> Self {
+    fn new(mdict: &'a MDict) -> Self {
         MdictIteratorData {
             mdict,
             buff_reader: None,
@@ -196,6 +261,44 @@ impl<'a> MdictIteratorData<'a> {
             record_block_offset: 0,
         }
     }
+
+    fn take_item(&mut self) -> Option<Item> {
+        let block = self.record_block.as_deref()?;
+        let offset = self.record_block_offset;
+        let block_end = offset + block.len() as u64;
+        if let Some((start, key)) = self.mdict.key_list.get(self.key_list_index) {
+            if *start < block_end {
+                self.key_list_index += 1;
+                let end = self
+                    .mdict
+                    .key_list
+                    .get(self.key_list_index)
+                    .map_or(block_end, |entry| entry.0);
+                let start = record_slice_index(*start, offset, block_end);
+                let end = record_slice_index(end, offset, block_end).max(start);
+                return Some((
+                    key.clone(),
+                    self.mdict.treat_record_data(&block[start..end]),
+                ));
+            }
+        }
+        self.record_block_offset = block_end;
+        self.record_block = None;
+        None
+    }
+}
+
+fn record_slice_index(position: u64, offset: u64, block_end: u64) -> usize {
+    // A negative Python slice index counts from the end of the block.
+    if position < offset {
+        (block_end - offset).saturating_sub(offset - position) as usize
+    } else {
+        (position.min(block_end) - offset) as usize
+    }
+}
+
+fn buffer_len(size: u64) -> usize {
+    usize::try_from(size).expect("Block size exceeds the platform address space")
 }
 
 struct MDictIteratorV1V2<'a> {
@@ -203,25 +306,23 @@ struct MDictIteratorV1V2<'a> {
 }
 
 impl<'a> MDictIteratorV1V2<'a> {
-    fn new(mdict: &'a mut MDict) -> Self {
+    fn new(mdict: &'a MDict) -> Self {
         let mut iter = MDictIteratorV1V2 {
             data: MdictIteratorData::new(mdict),
         };
-        iter.init();
+        iter.init().expect("Unable to read the record block index");
         iter
     }
 
     fn init(&mut self) -> std::io::Result<()> {
-        let mut f = File::open(&self.data.mdict.fname)?;
-
-        self.data.buff_reader = Some(BufReader::new(f));
+        self.data.buff_reader = Some(BufReader::new(File::open(&self.data.mdict.fname)?));
         let mut f = self.data.buff_reader.as_mut().unwrap();
 
         f.seek(SeekFrom::Start(self.data.mdict.record_block_offset))?;
 
         let num_record_blocks = self.data.mdict.read_number(&mut f);
         let num_entries = self.data.mdict.read_number(&mut f);
-        assert_eq!(num_entries, self.data.mdict.num_entries as u64);
+        assert_eq!(num_entries, self.data.mdict.num_entries);
 
         let record_block_info_size = self.data.mdict.read_number(&mut f);
 
@@ -230,8 +331,8 @@ impl<'a> MDictIteratorV1V2<'a> {
         // Record block info section
         let mut check_record_block_info_size = 0;
         for _ in 0..num_record_blocks {
-            let compressed_size = self.data.mdict.read_number(&mut f) as usize;
-            let decompressed_size = self.data.mdict.read_number(&mut f) as usize;
+            let compressed_size = self.data.mdict.read_number(&mut f);
+            let decompressed_size = self.data.mdict.read_number(&mut f);
             self.data
                 .record_block_info_list
                 .push_back((compressed_size, decompressed_size));
@@ -241,90 +342,49 @@ impl<'a> MDictIteratorV1V2<'a> {
 
         Ok(())
     }
-
-    fn get_item(&mut self) -> std::io::Result<Item> {
-        if let Some(record_block) = &self.data.record_block {
-            let record_block_len = record_block.len();
-            if let Some((record_start, key_text)) =
-                self.data.mdict.key_list.get(self.data.key_list_index)
-            {
-                let record_start = *record_start as usize;
-
-                // Reach the end of current record block
-                if record_start - self.data.record_block_offset >= record_block_len {
-                    self.data.record_block_offset += record_block_len;
-                    self.data.record_block = None;
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::NotFound,
-                        "No more items",
-                    ));
-                }
-
-                // Record end index
-                let record_end = if self.data.key_list_index < self.data.mdict.key_list.len() - 1 {
-                    self.data.mdict.key_list[self.data.key_list_index + 1].0 as usize
-                } else {
-                    record_block_len + self.data.record_block_offset
-                };
-
-                self.data.key_list_index += 1;
-                let start = record_start - self.data.record_block_offset;
-                let end = record_end - self.data.record_block_offset;
-                let data = &record_block[start..end];
-
-                return Ok((key_text.clone(), self.data.mdict.treat_record_data(data)));
-            }
-            self.data.record_block_offset += record_block_len;
-            self.data.record_block = None;
-        }
-        Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "No more items",
-        ))
-    }
 }
 
 impl<'a> Iterator for MDictIteratorV1V2<'a> {
     type Item = Item;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if let Ok(item) = self.get_item() {
+        if let Some(item) = self.data.take_item() {
             return Some(item);
         }
 
         while let Some((compressed_size, decompressed_size)) =
             self.data.record_block_info_list.pop_front()
         {
-            let mut f = self.data.buff_reader.as_mut().unwrap();
+            let f = self.data.buff_reader.as_mut().unwrap();
 
-            let mut compressed_data = vec![0; compressed_size];
+            let mut compressed_data = vec![0; buffer_len(compressed_size)];
             f.read_exact(compressed_data.as_mut_slice()).unwrap();
             self.data.size_counter += compressed_size;
 
             let record_block = self
                 .data
                 .mdict
-                .decode_block(&compressed_data, decompressed_size as u32);
+                .decode_block(&compressed_data, decompressed_size);
             self.data.record_block = Some(record_block);
 
-            if let Ok(item) = self.get_item() {
+            if let Some(item) = self.data.take_item() {
                 return Some(item);
             }
         }
-        assert_eq!(self.data.size_counter, self.data.record_block_size as usize);
+        assert_eq!(self.data.size_counter, self.data.record_block_size);
         None
     }
 }
 
 struct MDictIteratorV3<'a> {
     data: MdictIteratorData<'a>,
-    record_index: Vec<(u32, u32)>,
+    record_index: Vec<(u64, u64)>,
     num_record_blocks: u32,
     num_record_blocks_idx: u32,
 }
 
 impl<'a> MDictIteratorV3<'a> {
-    fn new(mdict: &'a mut MDict) -> Self {
+    fn new(mdict: &'a MDict) -> Self {
         let mut iterv3 = MDictIteratorV3 {
             data: MdictIteratorData::new(mdict),
             record_index: Vec::new(),
@@ -348,77 +408,36 @@ impl<'a> MDictIteratorV3<'a> {
         Ok(())
     }
 
-    fn get_record_block(&mut self) -> std::io::Result<Vec<u8>> {
-        let mut f = self.data.buff_reader.as_mut().unwrap();
-        let decompressed_size = self.data.mdict.read_u32(&mut f);
-        let compressed_size = self.data.mdict.read_u32(&mut f);
-
+    fn get_record_block(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+        let f = self.data.buff_reader.as_mut().unwrap();
         while self.num_record_blocks_idx < self.num_record_blocks {
-            let idx = self.num_record_blocks_idx as usize;
+            let decompressed_size = u64::from(f.read_u32::<BigEndian>()?);
+            let compressed_size = u64::from(f.read_u32::<BigEndian>()?);
+            let expected = self.record_index[self.num_record_blocks_idx as usize];
             self.num_record_blocks_idx += 1;
 
-            // Check against the record index information
-            if (compressed_size + 8, decompressed_size) != self.record_index[idx] {
-                let compressed_size = self.record_index[idx].0 - 8;
-                // Skip to the next block
+            if (compressed_size + 8, decompressed_size) != expected {
+                let indexed_size = expected
+                    .0
+                    .checked_sub(8)
+                    .expect("Invalid record block size in index");
+                let next_block = f
+                    .stream_position()?
+                    .checked_add(indexed_size)
+                    .expect("Invalid record block position");
                 println!("Skip (potentially) damaged record block");
-                f.seek(SeekFrom::Current(compressed_size as i64))?;
+                f.seek(SeekFrom::Start(next_block))?;
                 continue;
             }
-
-            let mut compressed_data = vec![0; compressed_size as usize];
+            let mut compressed_data = vec![0; buffer_len(compressed_size)];
             f.read_exact(&mut compressed_data)?;
-            return Ok(self
-                .data
-                .mdict
-                .decode_block(&compressed_data, decompressed_size));
+            return Ok(Some(
+                self.data
+                    .mdict
+                    .decode_block(&compressed_data, decompressed_size),
+            ));
         }
-        Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "No more record blocks",
-        ))
-    }
-
-    fn get_item(&mut self) -> std::io::Result<Item> {
-        if self.data.record_block.is_none() {
-            self.data.record_block = self.get_record_block().ok();
-        }
-
-        if let Some(record_block) = &self.data.record_block {
-            let record_block_len = record_block.len();
-
-            let idx = self.data.key_list_index;
-
-            let offset = self.data.record_block_offset;
-
-            if let Some((record_start, key_text)) = self.data.mdict.key_list.get(idx) {
-                let record_start = *record_start as usize;
-
-                // Reach the end of current record block
-                if record_start - offset >= record_block_len {
-                    self.data.record_block = None;
-                    self.data.record_block_offset += record_block_len;
-                    return self.get_item();
-                }
-
-                let record_end = if idx < self.data.mdict.key_list.len() - 1 {
-                    self.data.mdict.key_list[idx + 1].0 as usize
-                } else {
-                    record_block_len + offset
-                };
-
-                self.data.key_list_index += 1;
-                let data = record_block[record_start - offset..record_end - offset].to_vec();
-                return Ok((key_text.clone(), self.data.mdict.treat_record_data(&data)));
-            } else {
-                self.data.record_block = None;
-            }
-        }
-
-        Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "No more items",
-        ))
+        Ok(None)
     }
 }
 
@@ -426,7 +445,15 @@ impl<'a> Iterator for MDictIteratorV3<'a> {
     type Item = Item;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.get_item().ok()
+        loop {
+            if let Some(item) = self.data.take_item() {
+                return Some(item);
+            }
+            self.data.record_block = Some(
+                self.get_record_block()
+                    .expect("Unable to read record block")?,
+            );
+        }
     }
 }
 
@@ -435,7 +462,7 @@ struct MDictIterator<'a> {
 }
 
 impl<'a> MDictIterator<'a> {
-    fn new(mdict: &'a mut MDict) -> Self {
+    fn new(mdict: &'a MDict) -> Self {
         if mdict.version < 3.0 {
             MDictIterator {
                 iter: Box::new(MDictIteratorV1V2::new(mdict)),
@@ -456,20 +483,129 @@ impl<'a> Iterator for MDictIterator<'a> {
     }
 }
 
-impl MDict {
+/// An iterator over keys in dictionary order.
+pub struct Keys<'a>(std::slice::Iter<'a, (u64, Vec<u8>)>);
+
+impl Iterator for Keys<'_> {
+    type Item = Vec<u8>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(|(_, key)| key.clone())
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl ExactSizeIterator for Keys<'_> {}
+
+impl<'a> IntoIterator for &'a MDict {
+    type Item = Vec<u8>;
+    type IntoIter = Keys<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.keys()
+    }
+}
+
+macro_rules! typed_dictionary {
+    ($name:ident, $description:literal) => {
+        #[doc = $description]
+        pub struct $name(MDict);
+
+        impl Deref for $name {
+            type Target = MDict;
+
+            fn deref(&self) -> &MDict {
+                &self.0
+            }
+        }
+
+        impl<'a> IntoIterator for &'a $name {
+            type Item = Vec<u8>;
+            type IntoIter = Keys<'a>;
+
+            fn into_iter(self) -> Self::IntoIter {
+                self.keys()
+            }
+        }
+    };
+}
+
+typed_dictionary!(Mdx, "An MDX dictionary with text records.");
+typed_dictionary!(Mdd, "An MDD archive with binary resource records.");
+
+impl Mdx {
+    /// Opens an MDX file. The filename extension does not determine its type.
     pub fn new(
-        fname: &str,
+        path: impl AsRef<Path>,
         encoding: Option<&str>,
-        passcode: Option<(&[u8], &[u8])>,
+        substyle: bool,
+        passcode: Option<Passcode<'_>>,
+    ) -> Self {
+        Self(MDict::open_as(
+            path.as_ref(),
+            FileKind::Dictionary,
+            encoding,
+            passcode,
+            substyle,
+        ))
+    }
+}
+
+impl Mdd {
+    /// Opens an MDD file. The filename extension does not determine its type.
+    pub fn new(path: impl AsRef<Path>, passcode: Option<Passcode<'_>>) -> Self {
+        Self(MDict::open_as(
+            path.as_ref(),
+            FileKind::Resource,
+            None,
+            passcode,
+            false,
+        ))
+    }
+}
+
+pub use Mdd as MDD;
+pub use Mdx as MDX;
+
+impl MDict {
+    /// Opens an MDX or MDD file based on its extension.
+    pub fn new(
+        fname: impl AsRef<Path>,
+        encoding: Option<&str>,
+        passcode: Option<Passcode<'_>>,
         substyle: Option<bool>,
     ) -> Self {
-        let mut mdict = MDict {
-            fname: fname.to_string(),
-            encoding: encoding.unwrap_or("").to_string(),
+        let path = fname.as_ref();
+        let kind = match path.extension() {
+            Some(ext) if ext.eq_ignore_ascii_case("mdx") => FileKind::Dictionary,
+            Some(ext) if ext.eq_ignore_ascii_case("mdd") => FileKind::Resource,
+            _ => panic!("Unknown file type"),
+        };
+        Self::open_as(path, kind, encoding, passcode, substyle.unwrap_or(false))
+    }
+
+    fn open_as(
+        path: &Path,
+        kind: FileKind,
+        encoding: Option<&str>,
+        passcode: Option<Passcode<'_>>,
+        substyle: bool,
+    ) -> Self {
+        let mut mdict = Self {
+            fname: path.to_path_buf(),
+            kind,
+            encoding: match kind {
+                FileKind::Dictionary => encoding.unwrap_or("").to_uppercase(),
+                FileKind::Resource => "UTF-16".to_owned(),
+            },
             encrypted_key: None,
             encrypt: 0,
             header: HashMap::new(),
-            substyle: substyle.unwrap_or(false),
+            header_bytes: HashMap::new(),
+            substyle,
             stylesheet: HashMap::new(),
             key_list: Vec::new(),
             version: 0.0,
@@ -481,38 +617,65 @@ impl MDict {
             key_index_offset: 0,
             num_entries: 0,
         };
-
-        if fname.ends_with(".mdx") {
-            mdict.init_mdx(passcode);
-        } else if fname.ends_with(".mdd") {
-            mdict.init_mdd(passcode);
-        } else {
-            panic!("Unknown file type");
-        }
-
+        mdict.init(passcode);
         mdict
     }
 
-    pub fn keys<'a>(&'a mut self) -> impl Iterator<Item = Vec<u8>> + 'a {
-        self.key_list.iter().map(|(_, v)| v.to_vec()).into_iter()
+    /// Returns the dictionary entry count.
+    pub fn len(&self) -> u64 {
+        self.num_entries
     }
 
-    pub fn items<'a>(&'a mut self) -> impl Iterator<Item = Item> + 'a {
-        MDictIterator::new(self)
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
+    pub fn keys(&self) -> Keys<'_> {
+        Keys(self.key_list.iter())
+    }
+
+    /// Reads records on demand, in key order.
+    pub fn items(&self) -> impl Iterator<Item = Item> + '_ {
+        iter::once_with(|| MDictIterator::new(self)).flatten()
+    }
+
+    /// Returns the header fields as text. Use `header_bytes` for exact values.
     pub fn header(&self) -> &HashMap<String, String> {
         &self.header
     }
 
-    fn init(&mut self, passcode: Option<(&[u8], &[u8])>) {
-        self.header = self.read_header();
+    /// Returns the header fields with entities expanded and byte values preserved.
+    pub fn header_bytes(&self) -> &HashMap<Vec<u8>, Vec<u8>> {
+        &self.header_bytes
+    }
+
+    /// Returns the stylesheet lines without their line endings.
+    pub fn stylesheet_lines(&self) -> impl Iterator<Item = &[u8]> {
+        let style = self
+            .header_bytes
+            .get(b"StyleSheet".as_slice())
+            .map_or(&[][..], Vec::as_slice);
+        split_lines(style)
+    }
+
+    fn init(&mut self, passcode: Option<Passcode<'_>>) {
+        self.header_bytes = self.read_header();
+        self.header = self
+            .header_bytes
+            .iter()
+            .map(|(key, value)| {
+                (
+                    String::from_utf8_lossy(key).into_owned(),
+                    String::from_utf8_lossy(value).into_owned(),
+                )
+            })
+            .collect();
 
         // Decrypt regcode to get the encrypted key
         if let Some((regcode, userid)) = passcode {
             self.encrypted_key = Some(decrypt_regcode_by_userid(regcode, userid));
         } else if self.version >= 3.0 {
-            if let Some(uuid) = self.header.get("UUID") {
+            if let Some(uuid) = self.header_bytes.get(b"UUID".as_slice()) {
                 if !uuid.is_empty() {
                     self.encrypted_key = Some(encrypt_uuid64(uuid));
                 }
@@ -522,16 +685,7 @@ impl MDict {
         self.key_list = self.read_keys();
     }
 
-    fn init_mdx(&mut self, passcode: Option<(&[u8], &[u8])>) {
-        self.init(passcode);
-    }
-
-    fn init_mdd(&mut self, passcode: Option<(&[u8], &[u8])>) {
-        self.encoding = "UTF-16".to_string();
-        self.init(passcode);
-    }
-
-    fn read_record_index<R: Read + Seek>(&mut self, f: &mut R) -> std::io::Result<Vec<(u32, u32)>> {
+    fn read_record_index<R: Read + Seek>(&self, f: &mut R) -> std::io::Result<Vec<(u64, u64)>> {
         f.seek(SeekFrom::Start(self.record_index_offset))?;
 
         let num_record_blocks = self.read_u32(f);
@@ -539,8 +693,8 @@ impl MDict {
 
         let mut record_index = Vec::new();
         for _ in 0..num_record_blocks {
-            let decompressed_size = self.read_u32(f);
-            let compressed_size = self.read_u32(f) as usize;
+            let decompressed_size = u64::from(self.read_u32(f));
+            let compressed_size = buffer_len(u64::from(self.read_u32(f)));
             let mut compressed_data = vec![0; compressed_size];
             f.read_exact(&mut compressed_data)?;
             let record_block = self.decode_block(&compressed_data, decompressed_size);
@@ -555,145 +709,115 @@ impl MDict {
             while j < record_block.len() {
                 let block_size = (&record_block[j..j + 8]).read_u64::<BigEndian>()?;
                 let decompressed_size = (&record_block[j + 8..j + 16]).read_u64::<BigEndian>()?;
-                record_index.push((block_size as u32, decompressed_size as u32));
+                record_index.push((block_size, decompressed_size));
                 j += 16;
             }
         }
         Ok(record_index)
     }
 
-    fn read_header(&mut self) -> HashMap<String, String> {
-        let mut f = File::open(self.fname.clone()).expect("Unable to open file");
-
-        // Number of bytes of header text
-        let mut header_bytes_size = f
+    fn read_header(&mut self) -> HashMap<Vec<u8>, Vec<u8>> {
+        let mut f = File::open(&self.fname).expect("Unable to open file");
+        let header_size = f
             .read_u32::<BigEndian>()
             .expect("Unable to read header size");
-
-        let mut header_bytes = vec![0u8; header_bytes_size as usize];
+        let mut header_bytes = vec![0u8; header_size as usize];
         f.read_exact(&mut header_bytes).unwrap();
 
-        // 4 bytes: adler32 checksum of header, in little endian
         let adler32 = f
             .read_u32::<LittleEndian>()
-            .expect("Unable to read adler32 checksum");
-
+            .expect("Unable to read header checksum");
         assert_eq!(adler32, adler32_slice(&header_bytes));
+        self.key_block_offset = f.stream_position().expect("Unable to get file position");
 
-        // Mark down key block offset
-        self.key_block_offset = f
-            .seek(SeekFrom::Current(0))
-            .expect("Unable to get file position");
-
-        let header_text = if header_bytes.ends_with(&[0x00, 0x00]) {
-            // convert utf16 to utf8
-            let (cow, _, _) = UTF_16LE.decode(&header_bytes[..header_bytes.len() - 2]);
-            cow.to_string()
+        let header_text = if let Some(raw) = header_bytes.strip_suffix(b"\0\0") {
+            let (encoding, raw) = utf16_with_bom(raw);
+            encoding
+                .decode_without_bom_handling_and_without_replacement(raw)
+                .expect("Invalid UTF-16 header")
+                .into_owned()
+                .into_bytes()
         } else {
-            // Use the header bytes as they are
-            std::str::from_utf8(&header_bytes[..header_bytes.len() - 1])
-                .expect("Failed to convert header bytes to string")
-                .to_string()
+            header_bytes.pop();
+            header_bytes
         };
 
-        let header_tag = self.parse_header(&header_text);
+        static ATTRIBUTES: LazyLock<BytesRegex> =
+            LazyLock::new(|| BytesRegex::new(r#"(?s-u)(\w+)="(.*?)""#).unwrap());
+        let header: HashMap<_, _> = ATTRIBUTES
+            .captures_iter(&header_text)
+            .map(|cap| (cap[1].to_vec(), unescape_entities(&cap[2])))
+            .collect();
+        let field = |name: &[u8]| header.get(name).map(Vec::as_slice);
 
         if self.encoding.is_empty() {
-            if let Some(encoding) = header_tag.get("Encoding") {
-                self.encoding = encoding.to_uppercase();
-            } else {
-                self.encoding = "UTF-8".to_string();
+            let encoding = field(b"Encoding").unwrap_or(b"utf-8");
+            self.encoding = match encoding {
+                b"GBK" | b"GB2312" => "GB18030",
+                _ => std::str::from_utf8(encoding).expect("Invalid encoding label"),
             }
-            if ["GBK", "GB2312"].contains(&self.encoding.as_str()) {
-                self.encoding = "GB18030".to_string();
+            .to_owned();
+        }
+
+        self.encrypt = match field(b"Encrypted") {
+            None | Some(b"No") => 0,
+            Some(b"Yes") => 1,
+            Some(number) => std::str::from_utf8(number)
+                .unwrap()
+                .trim()
+                .parse()
+                .expect("Invalid encryption flag"),
+        };
+
+        if let Some(style) = field(b"StyleSheet") {
+            let mut lines = split_lines(style);
+            while let Some(key) = lines.next() {
+                let start = lines.next().expect("Missing start of style");
+                let end = lines.next().expect("Missing end of style");
+                self.stylesheet
+                    .insert(key.to_vec(), (start.to_vec(), end.to_vec()));
             }
         }
 
-        if !header_tag.contains_key("Encrypted") || header_tag.get("Encrypted").unwrap() == "No" {
-            self.encrypt = 0;
-        } else if header_tag["Encrypted"] == "Yes" {
-            self.encrypt = 1;
+        self.version = std::str::from_utf8(
+            field(b"GeneratedByEngineVersion").expect("Missing engine version"),
+        )
+        .unwrap()
+        .trim()
+        .parse()
+        .expect("Invalid engine version");
+        self.number_format = if self.version < 2.0 {
+            NumberFormat::BI
         } else {
-            self.encrypt = header_tag["Encrypted"]
-                .parse::<i32>()
-                .expect("Failed to parse encryption value");
+            NumberFormat::BQ
+        };
+        if self.version >= 3.0 {
+            self.encoding = "UTF-8".to_owned();
         }
-
-        if let Some(ss) = header_tag.get("StyleSheet") {
-            for chunk in ss.split('\n').collect::<Vec<_>>().chunks(3) {
-                if let [key, start, end] = chunk {
-                    self.stylesheet.insert(
-                        (*key).to_string(),
-                        ((*start).to_string(), (*end).to_string()),
-                    );
-                }
-            }
-        }
-
-        self.version = header_tag
-            .get("GeneratedByEngineVersion")
-            .unwrap()
-            .parse::<f32>()
-            .expect("Failed to parse version");
-        if self.version < 2.0 {
-            self.number_format = NumberFormat::BI;
-        } else {
-            self.number_format = NumberFormat::BQ;
-            if self.version >= 3.0 {
-                self.encoding = "UTF-8".to_string();
-            }
-        }
-
-        header_tag
-    }
-
-    fn parse_header(&mut self, header_text: &str) -> HashMap<String, String> {
-        // def _parse_header(self, header):
-        //     """
-        //     extract attributes from <Dict attr="value" ... >
-        //     """
-        //     taglist = re.findall(rb'(\w+)="(.*?)"', header, re.DOTALL)
-        //     tagdict = {}
-        //     for key, value in taglist:
-        //         tagdict[key] = _unescape_entities(value)
-        //     return tagdict
-
-        let mut header = HashMap::new();
-
-        let re = Regex::new(r#"(\w+)="(.*?)""#).unwrap();
-        for cap in re.captures_iter(header_text) {
-            let key = cap.get(1).unwrap().as_str();
-            let value = cap.get(2).unwrap().as_str();
-            header.insert(key.to_string(), unescape_entities(value));
-        }
-
         header
     }
 
-    fn read_keys(&mut self) -> Vec<(u32, Vec<u8>)> {
+    fn read_keys(&mut self) -> Vec<(u64, Vec<u8>)> {
         if self.version >= 3.0 {
             self.read_keys_v3()
         } else if (self.encrypt & 0x01) != 0 && self.encrypted_key.is_none() {
+            println!("Try Brutal Force on Encrypted Key Blocks");
             self.read_keys_brutal()
         } else {
             self.read_keys_v1v2()
         }
     }
 
-    fn read_number<R: Read>(&mut self, f: &mut R) -> u64 {
+    fn read_number<R: Read>(&self, f: &mut R) -> u64 {
         self.number_format.read(f).unwrap()
     }
 
-    fn read_u64<R: Read>(&mut self, f: &mut R) -> u64 {
-        f.read_u64::<BigEndian>().unwrap()
-    }
-
-    fn read_u32<R: Read>(&mut self, f: &mut R) -> u32 {
+    fn read_u32<R: Read>(&self, f: &mut R) -> u32 {
         f.read_u32::<BigEndian>().unwrap()
     }
 
-    fn read_keys_v3(&mut self) -> Vec<(u32, Vec<u8>)> {
-        let mut f = File::open(self.fname.clone()).expect("Unable to open file");
+    fn read_keys_v3(&mut self) -> Vec<(u64, Vec<u8>)> {
+        let mut f = File::open(&self.fname).expect("Unable to open file");
         f.seek(SeekFrom::Start(self.key_block_offset))
             .expect("Unable to seek to key block offset");
 
@@ -725,10 +849,9 @@ impl MDict {
 
         let mut key_list = Vec::new();
         for _ in 0..num {
-            let decompressed_size = self.read_u32(&mut f);
-            let compressed_size = self.read_u32(&mut f);
-
-            let mut block_data = vec![0u8; compressed_size as usize];
+            let decompressed_size = u64::from(self.read_u32(&mut f));
+            let compressed_size = u64::from(self.read_u32(&mut f));
+            let mut block_data = vec![0u8; buffer_len(compressed_size)];
             f.read_exact(&mut block_data)
                 .expect("Unable to read block data");
 
@@ -736,12 +859,12 @@ impl MDict {
             key_list.extend(self.split_key_block(decompressed_block_data.as_slice()));
         }
 
-        self.num_entries = key_list.len() as u32;
+        self.num_entries = key_list.len() as u64;
         key_list
     }
 
-    fn read_keys_brutal(&mut self) -> Vec<(u32, Vec<u8>)> {
-        let mut f = File::open(self.fname.clone()).expect("Unable to open file");
+    fn read_keys_brutal(&mut self) -> Vec<(u64, Vec<u8>)> {
+        let mut f = File::open(&self.fname).expect("Unable to open file");
 
         f.seek(SeekFrom::Start(self.key_block_offset))
             .expect("Unable to seek to key block offset");
@@ -752,45 +875,46 @@ impl MDict {
             (4 * 4, b"\x01\x00\x00\x00")
         };
 
-        let mut block = vec![0u8; num_bytes as usize];
-        f.read(&mut block).expect("Unable to read block data");
-
+        f.seek(SeekFrom::Current(num_bytes)).unwrap();
+        let info_start = f.stream_position().unwrap();
         let mut key_block_info = vec![0u8; 8];
-        f.read(&mut key_block_info)
+        f.read_exact(&mut key_block_info)
             .expect("Unable to read key block info");
         if self.version >= 2.0 {
-            assert_eq!(&key_block_info[..4], b"\x02\x00\x00\x00");
+            assert_eq!(&key_block_info[..4], key_block_type);
         }
 
+        let mut search_from = key_block_info.len();
+        let mut chunk = [0; 1024];
         loop {
-            let fpos = f.seek(SeekFrom::Current(0)).unwrap();
-            let mut t = vec![0u8; 1024];
-            f.read(&mut t).expect("Unable to read block data");
-            if let Some(index) = t.iter().position(|&x| x == key_block_type[0]) {
-                key_block_info.extend(&t[..index]);
-                f.seek(SeekFrom::Start(fpos + index as u64)).unwrap();
+            let read = f.read(&mut chunk).expect("Unable to read block data");
+            assert_ne!(read, 0, "Key block marker not found");
+            key_block_info.extend_from_slice(&chunk[..read]);
+            if let Some(index) = key_block_info[search_from..]
+                .windows(key_block_type.len())
+                .position(|window| window == key_block_type)
+            {
+                let marker = search_from + index;
+                key_block_info.truncate(marker);
+                f.seek(SeekFrom::Start(info_start + marker as u64)).unwrap();
                 break;
-            } else {
-                key_block_info.extend(&t);
             }
+            search_from = search_from.max(key_block_info.len() - (key_block_type.len() - 1));
         }
 
         let key_block_info_list = self.decode_key_block_info(&key_block_info);
-        let key_block_size: u32 = key_block_info_list.iter().map(|(size, _)| size).sum();
-
-        let mut key_block_compressed = vec![0u8; key_block_size as usize];
-
-        let mut key_list = Vec::new();
-        if f.read(&mut key_block_compressed).is_ok() {
-            key_list = self.decode_key_block(&key_block_compressed, &key_block_info_list);
-        }
-        self.record_block_offset = f.seek(SeekFrom::Current(0)).unwrap();
-        self.num_entries = key_list.len() as u32;
+        let key_block_size = key_block_info_list.iter().map(|(size, _)| size).sum();
+        let mut key_block_compressed = vec![0u8; buffer_len(key_block_size)];
+        f.read_exact(&mut key_block_compressed)
+            .expect("Unable to read key block compressed data");
+        let key_list = self.decode_key_block(&key_block_compressed, &key_block_info_list);
+        self.record_block_offset = f.stream_position().unwrap();
+        self.num_entries = key_list.len() as u64;
         key_list
     }
 
-    fn read_keys_v1v2(&mut self) -> Vec<(u32, Vec<u8>)> {
-        let mut f = File::open(self.fname.clone()).expect("Unable to open file");
+    fn read_keys_v1v2(&mut self) -> Vec<(u64, Vec<u8>)> {
+        let mut f = File::open(&self.fname).expect("Unable to open file");
         f.seek(SeekFrom::Start(self.key_block_offset))
             .expect("Unable to seek to key block offset");
 
@@ -805,7 +929,7 @@ impl MDict {
         }
         let mut sf = Cursor::new(&block);
         let num_key_blocks = self.read_number(&mut sf);
-        self.num_entries = self.read_number(&mut sf) as u32;
+        self.num_entries = self.read_number(&mut sf);
         if self.version >= 2.0 {
             // skip the size of key block info section (decompressed size)
             self.read_number(&mut sf);
@@ -817,13 +941,13 @@ impl MDict {
             assert_eq!(adler32, adler32_slice(&block) & 0xffffffffu32);
         }
 
-        let mut key_block_info = vec![0u8; key_block_info_size as usize];
+        let mut key_block_info = vec![0u8; buffer_len(key_block_info_size)];
         f.read_exact(&mut key_block_info)
             .expect("Unable to read key block info");
         let key_block_info_list = self.decode_key_block_info(&key_block_info);
         assert_eq!(num_key_blocks as usize, key_block_info_list.len());
 
-        let mut key_block_compressed = vec![0u8; key_block_size as usize];
+        let mut key_block_compressed = vec![0u8; buffer_len(key_block_size)];
         f.read_exact(&mut key_block_compressed)
             .expect("Unable to read key block compressed data");
         let key_list = self.decode_key_block(&key_block_compressed, &key_block_info_list);
@@ -832,76 +956,56 @@ impl MDict {
     }
 
     fn decode_key_block(
-        &mut self,
+        &self,
         key_block_compressed: &[u8],
-        key_block_info_list: &[(u32, u32)],
-    ) -> Vec<(u32, Vec<u8>)> {
+        key_block_info_list: &[(u64, u64)],
+    ) -> Vec<(u64, Vec<u8>)> {
         let mut key_list = Vec::new();
-
-        let mut i = 0;
-        for &(block_compressed_size, block_decompressed_size) in key_block_info_list {
-            let key_block = self.decode_block(
-                &key_block_compressed[i..i + block_compressed_size as usize].to_vec(),
-                block_decompressed_size,
-            );
+        let mut rest = key_block_compressed;
+        for &(compressed_size, decompressed_size) in key_block_info_list {
+            let (compressed, remaining) = rest.split_at(buffer_len(compressed_size));
+            let key_block = self.decode_block(compressed, decompressed_size);
             key_list.extend(self.split_key_block(&key_block));
-            i += block_compressed_size as usize;
+            rest = remaining;
         }
-
         key_list
     }
 
     fn treat_record_data(&self, data: &[u8]) -> Vec<u8> {
-        if self.fname.ends_with(".mdd") {
-            data.to_vec()
+        if self.kind == FileKind::Resource {
+            return data.to_vec();
+        }
+
+        let decoded = decode_text(data, &self.encoding);
+        let text = decoded.trim_matches('\0').as_bytes();
+        if self.substyle && !self.stylesheet.is_empty() {
+            self.substitute_stylesheet(text)
         } else {
-            // # def _treat_record_data(self, data):
-            // #     # convert to utf-8
-            // #     data = data.decode(self._encoding, errors='ignore').strip(u'\x00').encode('utf-8')
-            // #     # substitute styles
-            // #     if self._substyle and self._stylesheet:
-            // #         data = self._substitute_stylesheet(data)
-            // #     return data
-
-            // # convert to utf-8
-            let encoding = Encoding::for_label(self.encoding.as_bytes()).unwrap();
-            let decoded = encoding.decode(&data).0;
-            let utf8encode = UTF_8.encode(decoded.trim_matches('\u{0000}')).0;
-            if self.substyle && !self.stylesheet.is_empty() {
-                self.substitute_stylesheet(&utf8encode)
-            } else {
-                utf8encode.to_vec()
-            }
+            text.to_vec()
         }
     }
 
-    fn substitute_stylesheet(&self, data: &[u8]) -> Vec<u8> {
-        let re = BytesRegex::new(r"\d+").unwrap();
-
-        let txt_list: Vec<&[u8]> = re.split(data).collect();
-        let txt_tag: Vec<&[u8]> = re.find_iter(data).map(|m| m.as_bytes()).collect();
-
-        let mut txt_styled = Vec::with_capacity(data.len());
-        txt_styled.extend_from_slice(txt_list[0]);
-
-        for (j, &p) in txt_list.iter().enumerate().skip(1) {
-            if let Some(style) = self
-                .stylesheet
-                .get(std::str::from_utf8(&txt_tag[j - 1][1..txt_tag[j - 1].len() - 1]).unwrap())
-            {
-                txt_styled.extend_from_slice(style.0.as_bytes());
-                txt_styled.extend_from_slice(p);
-                txt_styled.extend_from_slice(style.1.as_bytes());
-                if !p.is_empty() && p.last() == Some(&b'\n') {
-                    txt_styled.push(b'\r');
-                }
-                txt_styled.push(b'\n');
-            }
+    fn substitute_stylesheet(&self, text: &[u8]) -> Vec<u8> {
+        static MARKER: LazyLock<BytesRegex> =
+            LazyLock::new(|| BytesRegex::new(r"\x60[0-9]+\x60").unwrap());
+        let mut markers = MARKER.find_iter(text).peekable();
+        let mut styled = Vec::with_capacity(text.len());
+        let mut end = 0;
+        while let Some(marker) = markers.next() {
+            styled.extend_from_slice(&text[end..marker.start()]);
+            let tag = marker.as_bytes();
+            let (start_tag, end_tag) = &self.stylesheet[&tag[1..tag.len() - 1]];
+            let next = markers.peek().map_or(text.len(), |next| next.start());
+            styled.extend_from_slice(start_tag);
+            styled.extend_from_slice(&text[marker.end()..next]);
+            styled.extend_from_slice(end_tag);
+            end = next;
         }
-        txt_styled
+        styled.extend_from_slice(&text[end..]);
+        styled
     }
 
-    fn decode_key_block_info(&mut self, key_block_info: &[u8]) -> Vec<(u32, u32)> {
+    fn decode_key_block_info(&self, key_block_info: &[u8]) -> Vec<(u64, u64)> {
         let mut block_info = key_block_info.to_vec();
         if self.version >= 2.0 {
             assert!(block_info.starts_with(b"\x02\x00\x00\x00"));
@@ -929,22 +1033,21 @@ impl MDict {
 
         while cursor.position() < block_info.len() as u64 {
             // number of entries in current key block
-            if let Ok((block_compressed_size, block_decompressed_size)) =
+            key_block_info_list.push(
                 self.get_key_compressed_size(&byte_format, text_term, &mut cursor)
-            {
-                key_block_info_list.push((block_compressed_size, block_decompressed_size));
-            }
+                    .expect("Invalid key block index"),
+            );
         }
 
         key_block_info_list
     }
 
     fn get_key_compressed_size<R: Read + Seek>(
-        &mut self,
+        &self,
         byte_format: &NumberFormat,
         text_term: i64,
         mut cursor: &mut R,
-    ) -> Result<(u32, u32), std::io::Error> {
+    ) -> Result<(u64, u64), std::io::Error> {
         // number of entries in current key block
         self.number_format.read(&mut cursor)?;
 
@@ -963,58 +1066,37 @@ impl MDict {
         }
         let block_compressed_size = self.number_format.read(&mut cursor)?;
         let block_decompressed_size = self.number_format.read(&mut cursor)?;
-        Ok((block_compressed_size as u32, block_decompressed_size as u32))
+        Ok((block_compressed_size, block_decompressed_size))
     }
 
-    fn split_key_block(&mut self, key_block: &[u8]) -> Vec<(u32, Vec<u8>)> {
-        let mut key_list = Vec::new();
-        let mut key_start_index = 0;
-
-        while key_start_index < key_block.len() {
-            // the corresponding record's offset in record block
-            let key_id = self.number_format.read_buff(
-                &key_block[key_start_index..key_start_index + self.number_format.size()],
-            );
-            if key_id.is_err() {
-                break;
-            }
-            // key text ends with '\x00'
-            let (delimiter, width) = if self.encoding == "UTF-16" {
-                (b"\x00\x00".to_vec(), 2)
-            } else {
-                (b"\x00".to_vec(), 1)
-            };
-
-            let mut i = key_start_index + self.number_format.size();
-            let mut key_end_index = key_block.len();
-            while i < key_block.len() {
-                if &key_block[i..i + width] == delimiter {
-                    key_end_index = i;
-                    break;
-                }
-                i += width;
-            }
-
-            let (decode_str, _, _) = Encoding::for_label(self.encoding.as_bytes())
-                .unwrap()
-                .decode(&key_block[key_start_index + self.number_format.size()..key_end_index]);
-
-            let key_text = decode_str.trim().as_bytes().to_vec();
-
-            key_start_index = key_end_index + width;
-            key_list.push((key_id.unwrap() as u32, key_text));
+    fn split_key_block(&self, mut key_block: &[u8]) -> Vec<(u64, Vec<u8>)> {
+        let mut keys = Vec::new();
+        let width = if self.encoding == "UTF-16" { 2 } else { 1 };
+        while !key_block.is_empty() {
+            let key_id = self
+                .number_format
+                .read(&mut key_block)
+                .expect("Invalid record offset");
+            let key_end = key_block
+                .chunks_exact(width)
+                .position(|chunk| chunk == &b"\0\0"[..width])
+                .expect("Missing key terminator")
+                * width;
+            let decoded = decode_text(&key_block[..key_end], &self.encoding);
+            let key = decoded.trim_matches(|c| matches!(c, '\t'..='\r' | ' '));
+            keys.push((key_id, key.as_bytes().to_vec()));
+            key_block = &key_block[key_end + width..];
         }
-
-        key_list
+        keys
     }
 
-    fn decode_block(&mut self, block_data: &Vec<u8>, decompressed_size: u32) -> Vec<u8> {
+    fn decode_block(&self, block_data: &[u8], decompressed_size: u64) -> Vec<u8> {
         let mut cursor = std::io::Cursor::new(block_data);
 
         let info = cursor.read_i32::<LittleEndian>().unwrap();
         let compression_method = info & 0xf;
         let encryption_method = (info >> 4) & 0xf;
-        let encryption_size = (info >> 8) & 0xff;
+        let encryption_size = ((info >> 8) & 0xff) as usize;
 
         let adler32 = cursor.read_u32::<BigEndian>().unwrap();
         let encrypted_key = if self.encrypted_key.is_none() {
@@ -1024,17 +1106,18 @@ impl MDict {
         };
 
         let data = block_data[8..].to_vec();
+        let encryption_size = encryption_size.min(data.len());
 
         let decrypted_block = match encryption_method {
             0 => data,
             1 => {
-                let mut block = fast_decrypt(&data[..encryption_size as usize], &encrypted_key);
-                block.extend(data[encryption_size as usize..].to_vec());
+                let mut block = fast_decrypt(&data[..encryption_size], &encrypted_key);
+                block.extend_from_slice(&data[encryption_size..]);
                 block
             }
             2 => {
-                let mut block = salsa_decrypt(&data[..encryption_size as usize], &encrypted_key);
-                block.extend(data[encryption_size as usize..].to_vec());
+                let mut block = salsa_decrypt(&data[..encryption_size], &encrypted_key);
+                block.extend_from_slice(&data[encryption_size..]);
                 block
             }
             _ => panic!("encryption method {} not find", encryption_method),
@@ -1049,7 +1132,7 @@ impl MDict {
 
         let decompressed_block = match compression_method {
             0 => decrypted_block,
-            1 => lzo_decompress(&decrypted_block, decompressed_size as usize),
+            1 => lzo_decompress(&decrypted_block, buffer_len(decompressed_size)),
             2 => zlib_decompress(&decrypted_block),
             _ => panic!("compression method {} not find.", compression_method),
         };

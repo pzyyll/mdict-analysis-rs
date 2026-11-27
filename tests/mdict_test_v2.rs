@@ -3,7 +3,7 @@ use mdict_analysis::readmdict::MDict;
 #[test]
 fn test_mdx() {
     let file = r"tests/demov2.mdx";
-    let mut m1 = MDict::new(file, None, None, None);
+    let m1 = MDict::new(file, None, None, None);
 
     println!("mdx version: {:?}", m1.header());
 
@@ -22,7 +22,7 @@ fn test_mdx() {
 #[test]
 fn test_regcode_mdx() {
     // Force crack password
-    let mut m1 = MDict::new(r"tests/demov2_reg.mdx", None, None, None);
+    let m1 = MDict::new(r"tests/demov2_reg.mdx", None, None, None);
 
     for (i, (k, v)) in m1.items().enumerate() {
         println!(
@@ -38,7 +38,7 @@ fn test_regcode_mdx() {
 
 #[test]
 fn test_mdd() {
-    let mut md1 = MDict::new(r"tests/demov2.mdd", None, None, None);
+    let md1 = MDict::new(r"tests/demov2.mdd", None, None, None);
 
     let mut len = 0;
     for (i, (k, v)) in md1.items().enumerate() {

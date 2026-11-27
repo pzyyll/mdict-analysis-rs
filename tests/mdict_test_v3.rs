@@ -11,7 +11,7 @@ fn get_path(filename: &str) -> String {
 fn test_mdx() {
     let file = get_path("test.mdx");
 
-    let mut m1 = MDict::new(file.as_str(), None, None, None);
+    let m1 = MDict::new(file.as_str(), None, None, None);
 
     println!("mdx version: {:?}", m1.header());
 
@@ -31,7 +31,7 @@ fn test_regcode_mdx() {
     let userid = b"pzyyll@gmail.com";
     let file = get_path("test_regcode.mdx");
 
-    let mut m1 = MDict::new(file.as_str(), None, Some((&regcode, userid)), None);
+    let m1 = MDict::new(file.as_str(), None, Some((&regcode, userid)), None);
 
     let dict = m1.items().map(|(k, v)| (k, v)).collect::<HashMap<_, _>>();
 
@@ -44,7 +44,7 @@ fn test_regcode_mdx() {
 
 #[test]
 fn test_mdd() {
-    let mut md1 = MDict::new(r"tests/test.mdd", None, None, None);
+    let md1 = MDict::new(r"tests/test.mdd", None, None, None);
 
     let dict = md1.items().map(|(k, v)| (k, v)).collect::<HashMap<_, _>>();
 
