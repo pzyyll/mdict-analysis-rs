@@ -40,4 +40,15 @@ for (filename, data) in mdd.items() {
 
 Use `items()` to read records in key order. MDX records use UTF-8. MDD records keep their original bytes. Use `header_bytes()` to read header values without conversion. `readmdict::MDict::new` still selects the file type from its extension.
 
+Use `try_new` for a fallible open: `MDX::try_new(path, encoding, substyle, passcode)` and `MDD::try_new(path, passcode)` return `Result<_, mdict_analysis::Error>` instead of panicking, and `MDict::try_new` selects the file type from the extension. `new` keeps its panicking signature.
+
+`lookup` returns the record for an exact key:
+
+```rust
+let entry = mdx.lookup("ask")?;
+// Result<Option<(Vec<u8>, Vec<u8>)>>
+```
+
+Keys are compared as UTF-8 bytes, so the key must use the same form the dictionary stores; an MDD resource keeps its backslash-separated path. A lookup scans the key list, so its cost grows with the entry count.
+
 Use `default-features = false` to build the library without the command-line tool and file dialog. The encoding override supports MDict text encodings and the labels supported by `encoding_rs`, not all Python codecs.
